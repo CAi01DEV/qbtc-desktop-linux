@@ -150,6 +150,11 @@ dialog.recovery::backdrop {
                         <button onclick="walletGen()" style="flex: 1;">Create Wallet</button>
                         <button onclick="checkBalance()" class="btn-cyan" style="flex: 1;">Check Balance</button>
                     </div>
+<button onclick="openRestoreWallet()"
+style="margin-top:12px;background:#30343d;color:white;">
+Restore Wallet
+</button>
+
                 </div>
 
                 <div class="card balance-box">
@@ -392,6 +397,60 @@ dialog.recovery::backdrop {
             });
         }
 
+
+        async function walletRequest(path, payload) {
+            let res;
+
+            try {
+                res = await secureFetch(path, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(payload)
+                });
+            } catch (_) {
+                throw new Error(
+                    "Local Core connection failed. Check the vault before retrying."
+                );
+            }
+
+            if (!res.ok) {
+                throw new Error("Local Core HTTP error: " + res.status);
+            }
+
+            let data;
+            try {
+                data = await res.json();
+            } catch (_) {
+                throw new Error(
+                    "Invalid Core response. Check whether the wallet was saved."
+                );
+            }
+
+            if (!data.success) {
+                const msg = String(data.message || "");
+
+                if (/already exists/i.test(msg)) {
+                    throw new Error(
+                        "Wallet alias already exists. Use Check Balance or a new alias."
+                    );
+                }
+
+                if (/mnemonic|invalid.*phrase/i.test(msg)) {
+                    throw new Error("Invalid recovery phrase.");
+                }
+
+                throw new Error(
+                    "Core rejected the wallet request. Check the alias and local vault."
+                );
+            }
+
+            return data;
+        }
+
+        function validAlias(alias) {
+            return /^[A-Za-z0-9_-]{1,64}$/.test(alias);
+        }
+
         async function walletGen() {
             if (creatingWallet) return;
 
@@ -399,8 +458,20 @@ dialog.recovery::backdrop {
             const password = document.getElementById('ov-pwd');
             const cons = document.getElementById('ov-console');
 
-            if (!alias || !password.value) {
-                cons.textContent = "Wallet alias and password required.";
+            if (!validAlias(alias) || !password.value.trim()) {
+                cons.textContent = "Valid alias and password required.";
+                return;
+            }
+
+            // Verify that the backup dialog works BEFORE generating keys.
+            const dialog = document.getElementById('recovery-dialog');
+
+            try {
+                dialog.showModal();
+                dialog.close();
+            } catch (_) {
+                cons.textContent =
+                    "Backup window unavailable. No wallet request sent.";
                 return;
             }
 
@@ -408,35 +479,20 @@ dialog.recovery::backdrop {
             cons.textContent = "Creating encrypted wallet...";
 
             try {
-                const res = await secureFetch('/wallet_gen', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({
-                        wallet_name: alias,
-                        password: password.value
-                    })
+                const data = await walletRequest('/wallet_gen', {
+                    wallet_name: alias,
+                    password: password.value
                 });
-
-                const data = await res.json();
-
-                if (!res.ok || !data.success) {
-                    cons.textContent =
-                        "Wallet creation failed. Check the alias and node.";
-                    return;
-                }
-
-                password.value = "";
-
-                cons.textContent =
-                    "Wallet created.\n\nAddress:\n" +
-                    String(data.address || "");
 
                 if (typeof data.mnemonic !== 'string' ||
                     data.mnemonic.trim().split(/\s+/).length !== 12) {
-                    cons.textContent +=
-                        "\n\nRecovery phrase unavailable. Do not fund this wallet.";
+                    cons.textContent =
+                        "Recovery phrase unavailable. Do not fund this wallet.";
                     return;
                 }
+
+                cons.textContent =
+                    "Wallet created.\n\nAddress:\n" + data.address;
 
                 const backup = showRecoveryBackup(data.mnemonic);
                 data.mnemonic = "";
@@ -444,17 +500,82 @@ dialog.recovery::backdrop {
 
                 cons.textContent += "\n\nBackup confirmed.";
 
-            } catch (_) {
-                cons.textContent =
-                    "Wallet setup interrupted. Check the vault before retrying.";
+            } catch (e) {
+                cons.textContent = e.message;
             } finally {
-                creatingWallet = false;
                 password.value = "";
+                creatingWallet = false;
             }
         }
 
+        function openRestoreWallet() {
+            if (creatingWallet) return;
+            document.getElementById('restore-alias').value = "";
+            document.getElementById('restore-password').value = "";
+            document.getElementById('restore-phrase').value = "";
+            document.getElementById('restore-status').textContent = "";
+            document.getElementById('restore-dialog').showModal();
+        }
 
+        function closeRestoreWallet() {
+            if (creatingWallet) return;
+            document.getElementById('restore-password').value = "";
+            document.getElementById('restore-phrase').value = "";
+            document.getElementById('restore-dialog').close();
+        }
 
+        async function restoreWallet() {
+            if (creatingWallet) return;
+
+            const alias = document.getElementById('restore-alias').value.trim();
+            const pwd = document.getElementById('restore-password');
+            const phrase = document.getElementById('restore-phrase');
+            const status = document.getElementById('restore-status');
+            const btn = document.getElementById('restore-submit');
+
+            let words = phrase.value.trim().split(/\s+/).join(" ");
+
+            if (!validAlias(alias) || !pwd.value.trim()) {
+                status.textContent = "Valid new alias and password required.";
+                return;
+            }
+
+            if (words.split(" ").length !== 12) {
+                status.textContent = "Enter all 12 recovery words in order.";
+                return;
+            }
+
+            creatingWallet = true;
+            btn.disabled = true;
+            status.textContent = "Restoring wallet...";
+
+            try {
+                const data = await walletRequest('/wallet_restore', {
+                    wallet_name: alias,
+                    password: pwd.value,
+                    mnemonic: words
+                });
+
+                document.getElementById('ov-alias').value = alias;
+                document.getElementById('ov-pwd').value = "";
+
+                document.getElementById('ov-console').textContent =
+                    "Wallet restored successfully.\n\nAddress:\n" +
+                    data.address +
+                    "\n\nVerify your original receiving address.";
+
+                document.getElementById('restore-dialog').close();
+
+            } catch (e) {
+                status.textContent = e.message;
+            } finally {
+                words = "";
+                phrase.value = "";
+                pwd.value = "";
+                creatingWallet = false;
+                btn.disabled = false;
+            }
+        }
 
         function escapeHtml(value) {
             return String(value ?? "").replace(/[&<>"']/g, c =>
@@ -553,6 +674,34 @@ async function checkBalance() {
     <button id="recovery-done" class="btn-cyan" disabled>
         Finish setup
     </button>
+</dialog>
+
+
+<dialog id="restore-dialog" class="recovery"
+oncancel="event.preventDefault();closeRestoreWallet()">
+<h2>Restore Wallet</h2>
+<p>Recover an existing wallet using your original 12 words.
+Choose a new local wallet alias and encryption password.</p>
+
+<label>New wallet alias</label>
+<input id="restore-alias" autocomplete="off" spellcheck="false">
+
+<label style="margin-top:15px">Recovery phrase</label>
+<input id="restore-phrase" type="password"
+autocomplete="off" spellcheck="false" autocapitalize="off"
+placeholder="Enter your 12 recovery words">
+
+<label style="margin-top:15px">Encryption password</label>
+<input id="restore-password" type="password" autocomplete="new-password">
+
+<p id="restore-status" role="status"></p>
+
+<button id="restore-submit" onclick="restoreWallet()">
+Restore Wallet
+</button>
+
+<button onclick="closeRestoreWallet()"
+style="background:#30343d;color:white;">Cancel</button>
 </dialog>
 
 </body>
